@@ -1,0 +1,28 @@
+[package]
+name = "ra_io"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Audio I/O with one callback: PipeWire and ALSA on Linux, CoreAudio on macOS."
+publish = false # publishing is the owner's call: remove this line to release
+repository = "https://github.com/recode-audio/ra-audio-rs"
+homepage = "https://github.com/recode-audio/ra-audio-rs"
+readme = "README.md"
+keywords = ["audio", "pipewire", "alsa", "coreaudio", "realtime"]
+categories = ["multimedia::audio"]
+rust-version = "1.75"
+
+[features]
+default = ["pipewire"]
+pipewire = ["dep:pipewire"] # needs libpipewire >= 0.3.65; --no-default-features builds ALSA only
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = { version = "0.9", optional = true }
+alsa = "0.10"
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = "0.14"
+
+[dev-dependencies]
+ra_rt = { path = "../ra_rt" }

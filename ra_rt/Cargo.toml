@@ -1,0 +1,16 @@
+[package]
+name = "ra_rt"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Realtime audio setup (priority, denormals, memory lock, power) and a studio check"
+publish = false # publishing is the owner's call: remove this line to release
+repository = "https://github.com/recode-audio/ra-audio-rs"
+homepage = "https://github.com/recode-audio/ra-audio-rs"
+readme = "README.md"
+keywords = ["audio", "realtime", "linux", "latency", "pipewire"]
+categories = ["multimedia::audio", "os"]
+rust-version = "1.75"
+
+[dependencies]
+serde_json = "1" # the JSON report

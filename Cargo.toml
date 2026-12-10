@@ -1,0 +1,6 @@
+[workspace]
+members = ["ra_rt", "ra_io"]
+resolver = "2"
+
+[profile.release]
+debug = false
