@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Native PipeWire: `pw_stream`s processed on PipeWire's realtime data thread.
 //! Duplex is two streams in one node group, so they run in the same graph cycle.
+use crate::duplex::{Capture, Ring};
 use crate::{Config, Runner, MAX_FRAMES};
 use ::pipewire as pw;
 use pw::properties::properties;
@@ -8,76 +9,9 @@ use pw::spa;
 use pw::stream::{StreamBox, StreamFlags, StreamState};
 use spa::param::audio::{AudioFormat, AudioInfoRaw, MAX_CHANNELS};
 use spa::pod::Pod;
-use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
-
-/// Captured samples on their way to the playback callback. One writer (the capture stream's
-/// process) and one reader (the playback stream's), which PipeWire may run on different threads.
-struct Ring {
-    buf: Box<[AtomicU32]>,
-    head: AtomicUsize, // written by the writer only
-    tail: AtomicUsize, // written by the reader only
-    lost: AtomicBool,  // set by the writer when samples did not fit; taken by the reader
-}
-impl Ring {
-    fn new(cap: usize) -> Self {
-        Ring { buf: (0..cap).map(|_| AtomicU32::new(0)).collect(), head: 0.into(), tail: 0.into(), lost: false.into() }
-    }
-    /// Reader: samples waiting.
-    fn len(&self) -> usize {
-        self.head.load(Acquire).wrapping_sub(self.tail.load(Relaxed))
-    }
-    /// Writer: what does not fit is dropped and flagged, so the reader re-syncs past the gap.
-    fn push(&self, mut samples: impl Iterator<Item = f32>) {
-        let head = self.head.load(Relaxed);
-        let free = self.buf.len() - head.wrapping_sub(self.tail.load(Acquire));
-        let mut n = 0;
-        for v in samples.by_ref().take(free) {
-            self.buf[head.wrapping_add(n) % self.buf.len()].store(v.to_bits(), Relaxed);
-            n += 1;
-        }
-        self.head.store(head.wrapping_add(n), Release);
-        if samples.next().is_some() {
-            self.lost.store(true, Release);
-        }
-    }
-    /// Reader, once per playback cycle that takes `need` samples: keeps one spare block between
-    /// capture and playback, whose order inside a graph cycle can change, so the input never slips
-    /// against the output. A gap, a pile-up or lost capture re-syncs; returns true when that counts
-    /// as an xrun.
-    fn line_up(&self, primed: &mut bool, need: usize) -> bool {
-        let lost = self.lost.swap(false, Acquire);
-        let len = self.len();
-        if lost {
-            // Everything waiting is from before the gap: drop it and prime on what comes after.
-            // An xrun only if playback was running; unprimed, nothing was played across the gap.
-            self.skip(len);
-            return std::mem::replace(primed, false);
-        }
-        if !*primed && len >= 2 * need {
-            *primed = true;
-            self.skip(len - 2 * need);
-        } else if *primed && (len < need || len > 4 * need) {
-            *primed = false;
-            return true;
-        }
-        false
-    }
-    /// Reader: takes `out.len()` samples, which must be no more than `len()`.
-    fn pop(&self, out: &mut [f32]) {
-        let tail = self.tail.load(Relaxed);
-        for (i, s) in out.iter_mut().enumerate() {
-            *s = f32::from_bits(self.buf[tail.wrapping_add(i) % self.buf.len()].load(Relaxed));
-        }
-        self.tail.store(tail.wrapping_add(out.len()), Release);
-    }
-    /// Reader: drops `n` samples, no more than `len()`.
-    fn skip(&self, n: usize) {
-        self.tail.store(self.tail.load(Relaxed).wrapping_add(n), Release);
-    }
-}
 
 struct Handle {
     quit: pw::channel::Sender<()>,
@@ -146,10 +80,7 @@ struct Play {
     runner: Runner,
     position: *const spa::sys::spa_io_position,
     last: Option<(u64, u64, u64)>, // clock position, duration, driver xrun total
-    captured: Arc<Ring>,
-    input: Vec<f32>,
-    /// The ring holds a spare block, so input lines up sample-for-sample with output.
-    primed: bool,
+    capture: Capture,
 }
 
 fn format_pod(rate: u32, channels: usize) -> Result<Vec<u8>, pw::Error> {
@@ -158,16 +89,14 @@ fn format_pod(rate: u32, channels: usize) -> Result<Vec<u8>, pw::Error> {
     info.set_rate(rate);
     info.set_channels(channels as u32);
     let mut position = [0; MAX_CHANNELS];
-    if channels == 1 {
-        position[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO;
-    } else {
-        for (i, p) in position.iter_mut().take(channels).enumerate() {
-            *p = match i {
-                0 => spa::sys::SPA_AUDIO_CHANNEL_FL,
-                1 => spa::sys::SPA_AUDIO_CHANNEL_FR,
-                _ => spa::sys::SPA_AUDIO_CHANNEL_AUX0 + i as u32 - 2,
-            };
-        }
+    // Wider than stereo: AUX on every channel, so channel n is device channel n. A mix such as
+    // FL,FR,AUX0,AUX1 makes PipeWire's channel mixer match by name against a pro-audio node
+    // (AUX0..): AUX0 lands on device channel 3 and FL / FR on nothing (silent iD4 loop, 2026-12-10).
+    // Against a FL,FR node AUX channels still go across by index.
+    match channels {
+        1 => position[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO,
+        2 => position[..2].copy_from_slice(&[spa::sys::SPA_AUDIO_CHANNEL_FL, spa::sys::SPA_AUDIO_CHANNEL_FR]),
+        _ => position.iter_mut().take(channels).enumerate().for_each(|(i, p)| *p = spa::sys::SPA_AUDIO_CHANNEL_AUX0 + i as u32),
     }
     info.set_position(position);
     let object = spa::pod::Object {
@@ -228,9 +157,9 @@ fn main_loop(
         flags |= StreamFlags::DONT_RECONNECT;
     }
     let shared = runner.shared.clone();
-    // ponytail: input needs two quanta in the ring, so a quantum over 4 * MAX_FRAMES plays silent
-    // input (a full ring is an xrun, not stale input); raise the size if PipeWire runs that large.
-    let captured = Arc::new(Ring::new(8 * MAX_FRAMES * c.inputs));
+    // ponytail: input needs two quanta in the ring, so a quantum over 4 * MAX_FRAMES is an xrun
+    // every cycle with silent input; raise the size if PipeWire runs that large.
+    let captured = Arc::new(Ring::new(8 * MAX_FRAMES * c.inputs, c.inputs));
     // Each stream reports once: running (Streaming; Paused comes before the target is looked up)
     // or failed. After that, an error or an unlink sets `failed`.
     let watch = |what: &'static str| {
@@ -283,11 +212,9 @@ fn main_loop(
         runner,
         position: std::ptr::null(),
         last: None,
-        captured,
-        input: vec![0.0; MAX_FRAMES * c.inputs],
-        primed: false,
+        capture: Capture::new(captured),
     };
-    let (ch_out, ch_in, rate) = (c.outputs, c.inputs, c.rate);
+    let (ch_out, rate) = (c.outputs, c.rate);
     let mut state = watch("playback");
     let _listener = playback
         .add_local_listener_with_user_data(data)
@@ -327,21 +254,9 @@ fn main_loop(
                         frames = frames.min((*raw).requested as usize);
                     }
                     let out = std::slice::from_raw_parts_mut(data.data.cast::<f32>(), frames * ch_out);
-                    let need = frames * ch_in;
-                    if ch_in > 0 && d.captured.line_up(&mut d.primed, need) {
+                    if d.capture.play(&mut d.runner, out, frames) {
                         d.runner.shared.xruns.fetch_add(1, Relaxed);
                     }
-                    // A quantum can be larger than MAX_FRAMES: the callback gets it in blocks.
-                    let (input, captured, primed) = (&mut d.input, &d.captured, d.primed);
-                    d.runner.period(frames, |cb, at, n| {
-                        let input = &mut input[..n * ch_in];
-                        if primed {
-                            captured.pop(input);
-                        } else {
-                            input.fill(0.0);
-                        }
-                        cb(input, &mut out[at * ch_out..(at + n) * ch_out]);
-                    });
                     let chunk = &mut *data.chunk;
                     chunk.offset = 0;
                     chunk.stride = stride as i32;
@@ -364,97 +279,4 @@ fn main_loop(
 
     mainloop.run();
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// One playback cycle: plays `need` samples once primed and checks each follows the last one
-    /// played, unless an xrun was counted in between. Returns whether this cycle was an xrun.
-    fn cycle(ring: &Ring, primed: &mut bool, last: &mut Option<f32>, need: usize) -> bool {
-        let xrun = ring.line_up(primed, need);
-        if xrun {
-            *last = None;
-        }
-        if *primed {
-            let mut out = vec![0.0; need];
-            ring.pop(&mut out);
-            for v in out {
-                if let Some(l) = *last {
-                    assert_eq!(v, l + 1.0, "played across a capture gap without an xrun");
-                }
-                *last = Some(v);
-            }
-        }
-        xrun
-    }
-    fn push(ring: &Ring, from: u32) {
-        ring.push((from..from + 100).map(|i| i as f32));
-    }
-
-    /// Capture overflows before playback first primes (capture starts first): the samples before
-    /// the gap must not be primed on and then played straight into the ones after it.
-    #[test]
-    fn overflow_while_unprimed_is_skipped() {
-        let (ring, need, mut primed, mut last) = (Ring::new(400), 100, false, None);
-        ring.push((0..500).map(|i| i as f32)); // 400..500 do not fit
-        let mut xruns = 0;
-        for k in 0..6 {
-            xruns += cycle(&ring, &mut primed, &mut last, need) as u32;
-            push(&ring, 1000 + 100 * k);
-        }
-        assert_eq!(last, Some(1399.0), "plays the audio after the gap");
-        assert_eq!(xruns, 0, "nothing was playing yet");
-    }
-
-    /// A full ring drops capture while playing (an xrun), and drops again before the next cycle,
-    /// while playback is unprimed: re-priming must skip that second gap too, not play across it.
-    #[test]
-    fn overflow_on_the_cycle_after_an_xrun_is_skipped() {
-        let (ring, need, mut primed, mut last) = (Ring::new(400), 100, false, None);
-        ring.push((0..200).map(|i| i as f32));
-        assert!(!cycle(&ring, &mut primed, &mut last, need) && primed);
-        push(&ring, 200);
-        assert!(!cycle(&ring, &mut primed, &mut last, need));
-        ring.push((300..700).map(|i| i as f32)); // 600..700 do not fit
-        assert!(cycle(&ring, &mut primed, &mut last, need), "a gap in the capture is an xrun");
-        assert!(!primed);
-        ring.push((700..1200).map(|i| i as f32)); // fills and drops again
-        let mut xruns = 0;
-        for k in 0..6 {
-            xruns += cycle(&ring, &mut primed, &mut last, need) as u32;
-            push(&ring, 2000 + 100 * k);
-        }
-        assert_eq!(last, Some(2399.0), "plays the audio after the second gap");
-        assert_eq!(xruns, 0, "one xrun, not one per cycle");
-    }
-
-    /// Writer and reader on two threads: every sample arrives once, in order.
-    #[test]
-    fn the_ring_carries_samples_between_threads_in_order() {
-        const N: u32 = 2_000_000;
-        let ring = Arc::new(Ring::new(1000));
-        let w = ring.clone();
-        let writer = std::thread::spawn(move || {
-            let mut next = 0;
-            while next < N {
-                let before = w.head.load(Relaxed);
-                w.push((next..N.min(next + 300)).map(|i| i as f32));
-                next += (w.head.load(Relaxed) - before) as u32;
-            }
-        });
-        let mut got = 0u32;
-        let mut buf = [0f32; 257];
-        while got < N {
-            let n = ring.len().min(buf.len());
-            ring.pop(&mut buf[..n]);
-            for &v in &buf[..n] {
-                assert_eq!(v, got as f32);
-                got += 1;
-            }
-        }
-        writer.join().unwrap();
-        assert_eq!(ring.len(), 0);
-    }
 }

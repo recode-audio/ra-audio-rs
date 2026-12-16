@@ -25,6 +25,25 @@ fn is_gap(expected: f64, got: f64, frames: u32) -> bool {
     (got - expected).abs() > (frames as f64 / 2.0).max(1.0)
 }
 
+/// One device period: the callback fills `out` a block at a time and `write` copies each block to
+/// the device at frame `at`, all inside the one timed period.
+fn render(runner: &mut Runner, out: &mut [f32], ch: usize, frames: usize, mut write: impl FnMut(&[f32], usize)) {
+    runner.period(frames, |cb, at, n| {
+        cb(&[], &mut out[..n * ch]);
+        write(&out[..n * ch], at);
+    });
+}
+
+/// Interleaved `src` into the device's channel buffers, starting at frame `at`.
+fn deinterleave<'a>(src: &[f32], ch: usize, at: usize, channels: impl Iterator<Item = &'a mut [f32]>) {
+    let n = src.len() / ch;
+    for (c, channel) in channels.enumerate().take(ch) {
+        for (i, s) in channel[at..at + n].iter_mut().enumerate() {
+            *s = src[i * ch + c];
+        }
+    }
+}
+
 pub(crate) fn start(cfg: &Config, mut runner: Runner) -> Result<Box<dyn std::any::Any>, String> {
     if cfg.inputs != 0 || cfg.device.is_some() {
         return Err("CoreAudio: only playback on the default device so far".into());
@@ -50,14 +69,7 @@ pub(crate) fn start(cfg: &Config, mut runner: Runner) -> Result<Box<dyn std::any
             runner.shared.xruns.fetch_add(1, Relaxed);
         }
         next = Some(time_stamp.mSampleTime + num_frames as f64);
-        runner.period(num_frames, |cb, at, n| {
-            cb(&[], &mut out[..n * ch]);
-            for (c, channel) in data.channels_mut().enumerate().take(ch) {
-                for (i, s) in channel[at..at + n].iter_mut().enumerate() {
-                    *s = out[i * ch + c];
-                }
-            }
-        });
+        render(&mut runner, &mut out, ch, num_frames, |src, at| deinterleave(src, ch, at, data.channels_mut()));
         Ok(())
     })
     .map_err(e)?;
@@ -67,7 +79,49 @@ pub(crate) fn start(cfg: &Config, mut runner: Runner) -> Result<Box<dyn std::any
 
 #[cfg(test)]
 mod tests {
-    use super::is_gap;
+    use super::{deinterleave, is_gap, render};
+    use crate::tests::{clock, counts, runner, PERIOD_NS};
+    use crate::MAX_FRAMES;
+
+    /// 8195 frames of stereo through the real render path: every frame lands on the device in its
+    /// channel, the callback sees blocks of 8192 then 3, and the period is one record.
+    fn render_8195(block_ns: impl Fn(usize) -> u64 + Send + 'static) -> ((u64, u32, u64, u64), Vec<usize>) {
+        let sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (s, mut next) = (sizes.clone(), 0.0f32);
+        let mut r = runner(move |_, out: &mut [f32]| {
+            let n = out.len() / 2;
+            s.lock().unwrap().push(n);
+            for f in out.chunks_mut(2) {
+                (f[0], f[1]) = (next, -next);
+                next += 1.0;
+            }
+            clock::advance(block_ns(n));
+        });
+        let frames = MAX_FRAMES + 3;
+        let mut planar = [vec![f32::NAN; frames], vec![f32::NAN; frames]];
+        let mut out = vec![0.0; MAX_FRAMES * 2];
+        render(&mut r, &mut out, 2, frames, |src, at| deinterleave(src, 2, at, planar.iter_mut().map(|c| c.as_mut_slice())));
+        for i in 0..frames {
+            assert_eq!((planar[0][i], planar[1][i]), (i as f32, -(i as f32)), "frame {i}");
+        }
+        let sizes = sizes.lock().unwrap().clone();
+        (counts(&r), sizes)
+    }
+
+    #[test]
+    fn a_long_period_is_one_on_time_record() {
+        // The 3-frame block takes far over its own 62 µs; the period is still well inside 170.7 ms.
+        let (c, sizes) = render_8195(|_| 1_000_000);
+        assert_eq!(sizes, [MAX_FRAMES, 3]);
+        assert_eq!(c, (1, MAX_FRAMES as u32 + 3, 2_000_000, 0));
+    }
+
+    #[test]
+    fn a_long_period_over_its_budget_is_late_once() {
+        let (c, sizes) = render_8195(|n| if n == 3 { 2 } else { PERIOD_NS - 1 });
+        assert_eq!(sizes, [MAX_FRAMES, 3]);
+        assert_eq!(c, (1, MAX_FRAMES as u32 + 3, PERIOD_NS + 1, 1));
+    }
 
     #[test]
     fn resampler_jitter_is_not_an_xrun_but_a_lost_block_is() {

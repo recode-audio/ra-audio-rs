@@ -22,6 +22,9 @@ mod alsa;
 mod coreaudio;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod pipewire;
+/// PipeWire's capture ring and playback period, platform-free so their tests run everywhere.
+#[cfg(any(test, all(target_os = "linux", feature = "pipewire")))]
+mod duplex;
 /// Without the `pipewire` feature (distros whose libpipewire is older than 0.3.65): ALSA only.
 #[cfg(all(target_os = "linux", not(feature = "pipewire")))]
 mod pipewire {
@@ -126,6 +129,8 @@ pub(crate) struct Runner {
     cb: Callback,
     start: Option<Box<dyn FnOnce() + Send>>,
     pub shared: Arc<Shared>,
+    /// `Instant::now`; a test clock in the tests.
+    now: fn() -> Instant,
 }
 
 impl Runner {
@@ -147,14 +152,14 @@ impl Runner {
             f();
         }
         // Timed over the whole period: a short last block has no budget of its own.
-        let t = Instant::now();
+        let t = (self.now)();
         let mut at = 0;
         while at < frames {
             let n = (frames - at).min(MAX_FRAMES);
             block(&mut self.cb, at, n);
             at += n;
         }
-        let ns = t.elapsed().as_nanos() as u64;
+        let ns = (self.now)().duration_since(t).as_nanos() as u64;
         let s = &self.shared;
         if ns * s.rate.load(Relaxed) as u64 > frames as u64 * 1_000_000_000 {
             s.late.fetch_add(1, Relaxed);
@@ -207,7 +212,7 @@ pub fn open(
     }
     let shared = Arc::new(Shared::default());
     shared.rate.store(cfg.sample_rate, Relaxed);
-    let runner = Runner { cb: Box::new(cb), start: cfg.on_audio_thread.take(), shared: shared.clone() };
+    let runner = Runner { cb: Box::new(cb), start: cfg.on_audio_thread.take(), shared: shared.clone(), now: Instant::now };
 
     #[cfg(target_os = "linux")]
     let (backend, handle) = match cfg.backend {
@@ -241,27 +246,56 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    /// The test clock: per thread, moved only by `advance`.
+    pub(crate) mod clock {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        thread_local!(static NS: Cell<u64> = const { Cell::new(0) });
+        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        pub fn now() -> Instant {
+            *BASE.get_or_init(Instant::now) + Duration::from_nanos(NS.with(Cell::get))
+        }
+        pub fn advance(ns: u64) {
+            NS.with(|t| t.set(t.get() + ns));
+        }
+    }
+
+    /// A runner at 48 kHz on the test clock.
+    pub(crate) fn runner(cb: impl FnMut(&[f32], &mut [f32]) + Send + 'static) -> Runner {
+        let shared = Arc::new(Shared { rate: AtomicU32::new(48_000), ..Default::default() });
+        Runner { cb: Box::new(cb), start: None, shared, now: clock::now }
+    }
+
+    /// (blocks, frames, max ns, late)
+    pub(crate) fn counts(r: &Runner) -> (u64, u32, u64, u64) {
+        let s = &r.shared;
+        (s.blocks.load(Relaxed), s.frames.load(Relaxed), s.max_ns.load(Relaxed), s.late.load(Relaxed))
+    }
+
+    /// 8195 frames at 48 kHz last 170.7 ms.
+    pub(crate) const PERIOD_NS: u64 = (MAX_FRAMES as u64 + 3) * 1_000_000_000 / 48_000;
+
     #[test]
     fn long_periods_reach_the_callback_in_max_frames_blocks() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = seen.clone();
-        let mut r = Runner {
-            cb: Box::new(move |input: &[f32], out: &mut [f32]| {
-                s.lock().unwrap().push((input.len(), input[0], out.len()));
-                out.fill(1.0);
-                std::thread::sleep(std::time::Duration::from_micros(200)); // over a 3-frame block's budget
-            }),
-            start: None,
-            shared: Arc::new(Shared { rate: AtomicU32::new(48_000), ..Default::default() }),
-        };
+        let mut r = runner(move |input: &[f32], out: &mut [f32]| {
+            s.lock().unwrap().push((input.len(), input[0], out.len()));
+            out.fill(1.0);
+            clock::advance(200_000); // over a 3-frame block's budget
+        });
         let frames = MAX_FRAMES + 3;
         let input: Vec<f32> = (0..frames).map(|i| i as f32).collect(); // 1 channel in
         let mut out = vec![0.0; frames * 2]; // 2 channels out
         r.run(&input, &mut out, frames);
         assert_eq!(*seen.lock().unwrap(), [(MAX_FRAMES, 0.0, 2 * MAX_FRAMES), (3, MAX_FRAMES as f32, 6)]);
         assert!(out.iter().all(|v| *v == 1.0), "no stale samples left at the end of the period");
-        assert_eq!(r.shared.blocks.load(Relaxed), 1, "one device period");
-        assert_eq!(r.shared.late.load(Relaxed), 0, "on time for the period, whatever its last block took");
+        assert_eq!(counts(&r), (1, frames as u32, 400_000, 0), "one on-time period, whatever its last block took");
+
+        // The same period, over its 170.7 ms: late once, not once per block.
+        let mut r = runner(|_, out: &mut [f32]| { out.fill(0.0); clock::advance(PERIOD_NS / 2 + 1) });
+        r.run(&input, &mut out, frames);
+        assert_eq!(counts(&r), (1, frames as u32, 2 * (PERIOD_NS / 2 + 1), 1));
     }
 
     #[test]
