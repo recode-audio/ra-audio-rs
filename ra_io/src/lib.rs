@@ -93,8 +93,9 @@ pub struct Info {
     pub sample_rate: u32,
     /// Size of the latest block.
     pub frames: u32,
-    /// Output latency the system reports, in frames: ALSA = device buffer; PipeWire = stream delay;
-    /// CoreAudio = one buffer (converter and safety offset not included). Not a loopback measurement.
+    /// Output latency the system reports, in frames: ALSA = device buffer; PipeWire = queued frames
+    /// (the latest block included) plus resampler frames plus graph delay; CoreAudio = one buffer
+    /// (converter and safety offset not included). Not a loopback measurement.
     pub latency_frames: u32,
 }
 
