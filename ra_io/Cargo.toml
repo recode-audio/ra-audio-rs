@@ -10,7 +10,7 @@ homepage = "https://github.com/recode-audio/ra-audio-rs"
 readme = "README.md"
 keywords = ["audio", "pipewire", "alsa", "coreaudio", "realtime"]
 categories = ["multimedia::audio"]
-rust-version = "1.75"
+rust-version = "1.77"
 
 [features]
 default = ["pipewire"]
